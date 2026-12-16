@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
@@ -915,6 +915,148 @@ it.each([
       });
   },
 );
+
+it("passes a scheduled sweep only when cancelled lanes never acquired a hosted runner", async () => {
+  const { jobs: workflowJobs, needs } = await requiredNeeds();
+  const requiredJob = z
+    .object({
+      permissions: z.record(z.string(), z.string()),
+      steps: z.array(
+        z
+          .object({
+            if: z.string().optional(),
+            run: z.string().optional(),
+            env: z.record(z.string(), z.string()).optional(),
+          })
+          .passthrough(),
+      ),
+    })
+    .parse(workflowJobs.required);
+  expect(requiredJob.permissions).toEqual({
+    contents: "read",
+    actions: "read",
+  });
+  const runnerLookup = requiredJob.steps.find((step) =>
+    step.run?.includes("/attempts/${GITHUB_RUN_ATTEMPT}/jobs"),
+  );
+  expect(runnerLookup?.if).toBe(
+    "github.event_name == 'schedule' && contains(join(needs.*.result, ','), 'cancelled')",
+  );
+  expect(
+    requiredJob.steps.find(
+      (step) => step.run === "node scripts/ci/required.mjs",
+    )?.env?.CI_RUN_JOBS_PATH,
+  ).toContain("github.event_name == 'schedule'");
+  const flags = await scopeFlags();
+  const root = await createTestTempDirectory("rea-required-runner-");
+  const unacquired = {
+    name: "Real Apple artifact CLI/MCP E2E",
+    status: "completed",
+    conclusion: "cancelled",
+    runner_id: 0,
+    runner_name: "",
+    steps: [],
+  };
+  const timedOut = {
+    ...unacquired,
+    name: "Native package baseline (darwin arm64)",
+    runner_id: 1000003811,
+    runner_name: "GitHub Actions 1000003811",
+    steps: [{ name: "Set up job", conclusion: "success" }],
+  };
+  const passed = {
+    ...timedOut,
+    name: "Static checks",
+    conclusion: "success",
+  };
+  const gate = async ({
+    event = "schedule",
+    result = "cancelled",
+    runJobs = [unacquired, passed] as unknown[] | null,
+  } = {}) => {
+    const directory = await mkdtemp(join(root, "case-"));
+    const runJobsPath = join(directory, "run-jobs.json");
+    if (runJobs)
+      // `gh api --paginate --slurp` returns one object per page.
+      await writeFile(
+        runJobsPath,
+        JSON.stringify([
+          { jobs: runJobs.slice(0, 1) },
+          { jobs: runJobs.slice(1) },
+        ]),
+      );
+    const jobs: Record<string, unknown> = Object.fromEntries(
+      needs.map((name) => [name, { result: "success" }]),
+    );
+    jobs.changes = {
+      result: "success",
+      outputs: {
+        ...Object.fromEntries(flags.map((flag) => [flag, "false"])),
+        tier: "fast",
+        test_mode: "full",
+        code: "true",
+        apple: "true",
+      },
+    };
+    jobs["apple-artifacts"] = { result };
+    const summary = join(directory, "summary.md");
+    const receipts = join(directory, "receipts");
+    const execution = executeWorkflowFixture(
+      process.execPath,
+      [
+        fileURLToPath(
+          new URL("../../../scripts/ci/required.mjs", import.meta.url),
+        ),
+      ],
+      {
+        env: workflowFixtureEnvironment({
+          GITHUB_EVENT_NAME: event,
+          GITHUB_STEP_SUMMARY: summary,
+          CI_JOBS: JSON.stringify(jobs),
+          CI_QUALIFICATION_DIRECTORY: receipts,
+          CI_RUN_JOBS_PATH: runJobsPath,
+        }),
+      },
+    );
+    return { execution, summary, receipts };
+  };
+
+  const excused = await gate();
+  await expect(excused.execution).resolves.toMatchObject({
+    stderr: "",
+    stdout: expect.stringContaining(
+      "::warning title=Hosted runner unavailable::GitHub never acquired a hosted runner for: apple-artifacts.",
+    ),
+  });
+  await expect(readFile(excused.summary, "utf8")).resolves.toContain(
+    "no qualification receipt is issued",
+  );
+  // The lane did not run, so the sweep must not claim a qualification.
+  await expect(readdir(excused.receipts)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+
+  for (const blocked of [
+    // A runner started, so the cancellation is a real timeout.
+    { runJobs: [timedOut] },
+    // One real timeout keeps every cancelled lane blocking.
+    { runJobs: [unacquired, timedOut] },
+    // Missing runner metadata never proves the lane was unavailable.
+    { runJobs: null },
+    { runJobs: [passed] },
+    { result: "failure" },
+    { event: "push" },
+    { event: "pull_request" },
+  ]) {
+    await expect(
+      (await gate(blocked)).execution,
+      JSON.stringify(blocked),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("CI lanes did not pass: apple-artifacts"),
+    });
+  }
+});
 
 it("rejects incomplete or malformed classification even when available jobs succeeded", async () => {
   const flags = await scopeFlags();
