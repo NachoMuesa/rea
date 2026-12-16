@@ -1,5 +1,39 @@
+import { appendFileSync, readFileSync } from "node:fs";
 import { CI_FLAGS, CI_LANES, testShardJob } from "./scopes.mjs";
 import { recordQualification } from "./qualification.mjs";
+
+/**
+ * Scheduled main sweeps tolerate cancelled lanes only when GitHub never gave
+ * any cancelled job in this attempt a runner. Failures, partial runs, and
+ * timeouts after a runner started still block, and pull request or push
+ * gating never consults this.
+ */
+function scheduledRunnerUnavailableLanes(failed) {
+  const path = process.env.CI_RUN_JOBS_PATH;
+  if (process.env.GITHUB_EVENT_NAME !== "schedule" || !path) return [];
+  const cancelled = failed.filter((name) => jobs[name]?.result === "cancelled");
+  if (!cancelled.length) return [];
+  let pages;
+  try {
+    pages = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return [];
+  }
+  const runJobs = Array.isArray(pages)
+    ? pages.flatMap((page) => (Array.isArray(page?.jobs) ? page.jobs : []))
+    : [];
+  const cancelledJobs = runJobs.filter(
+    (job) => job?.status === "completed" && job.conclusion === "cancelled",
+  );
+  const neverAcquired = (job) =>
+    Array.isArray(job.steps) &&
+    job.steps.length === 0 &&
+    !job.runner_id &&
+    !job.runner_name;
+  return cancelledJobs.length && cancelledJobs.every(neverAcquired)
+    ? cancelled
+    : [];
+}
 
 const jobs = JSON.parse(process.env.CI_JOBS);
 const outputs = jobs?.changes?.outputs;
@@ -91,14 +125,25 @@ for (const [name, job] of Object.entries(jobs)) {
   if (["failure", "cancelled"].includes(job.result) && !failed.includes(name))
     failed.push(name);
 }
-if (failed.length)
-  throw new Error(`CI lanes did not pass: ${failed.join(", ")}`);
-console.log("Every selected CI lane passed");
+const unacquired = scheduledRunnerUnavailableLanes(failed);
+const blocking = failed.filter((name) => !unacquired.includes(name));
+if (blocking.length)
+  throw new Error(`CI lanes did not pass: ${blocking.join(", ")}`);
+if (unacquired.length) {
+  const message = `GitHub never acquired a hosted runner for: ${unacquired.join(", ")}. These lanes did not run; no qualification receipt is issued for this scheduled run.`;
+  console.log(`::warning title=Hosted runner unavailable::${message}`);
+  if (process.env.GITHUB_STEP_SUMMARY)
+    appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      `### Hosted runner unavailable\n\n${message}\n`,
+    );
+} else console.log("Every selected CI lane passed");
 if (reused)
   console.log(
     `Qualification reused from run ${outputs.qualification_run_id}; no fresh provider observation`,
   );
 if (
+  !unacquired.length &&
   (outputs.tier === "full" ||
     (process.env.GITHUB_EVENT_NAME === "schedule" &&
       outputs.tier === "fast")) &&
