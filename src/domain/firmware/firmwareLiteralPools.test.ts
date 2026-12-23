@@ -26,6 +26,36 @@ const SAMPLE_SVD = `<device>
   </peripherals>
 </device>`;
 
+/**
+ * Parses a fixture at half and full size and requires the full size to cost at
+ * most 3x the half size: linearithmic work costs about 2x, quadratic work 4x.
+ * The ratio does not depend on machine speed or coverage overhead. Keeping the
+ * fastest of several interleaved runs drops scheduling and collection pauses.
+ */
+const expectLinearSvdParse = (
+  label: string,
+  fullSize: number,
+  svdOfSize: (size: number) => string,
+): ReturnType<typeof parseSvdPeripheralSpans> => {
+  const half = svdOfSize(fullSize / 2);
+  const full = svdOfSize(fullSize);
+  const time = (xml: string): number => {
+    const started = performance.now();
+    parseSvdPeripheralSpans(xml, 200_000);
+    return performance.now() - started;
+  };
+  const result = parseSvdPeripheralSpans(full, 200_000); // Also warms up.
+  let halfMs = Infinity;
+  let fullMs = Infinity;
+  for (let round = 0; round < 8; round += 1) {
+    halfMs = Math.min(halfMs, time(half));
+    fullMs = Math.min(fullMs, time(full));
+    if (round > 0 && fullMs <= 3 * halfMs) break;
+  }
+  expect(fullMs / halfMs, `${label}: full/half time`).toBeLessThanOrEqual(3);
+  return result;
+};
+
 const literalPoolFile = (
   path: string,
   digestDigit: string,
@@ -870,19 +900,14 @@ describe("firmwareLiteralPools domain scanner", () => {
     }
 
     // 5,000 overlapping equal-width (0x100000) blocks spaced 4 bytes apart sweep in linearithmic time.
-    const densePeriphs = Array.from(
-      { length: 5_000 },
-      (_, i) =>
-        `<peripheral><name>OV_${String(i)}</name><baseAddress>0x${(0x4000_0000 + i * 4).toString(16)}</baseAddress><addressBlock><offset>0x0</offset><size>0x100000</size><usage>registers</usage></addressBlock></peripheral>`,
-    ).join("");
-    const started = performance.now();
-    const denseRes = parseSvdPeripheralSpans(
-      `<device><peripherals>${densePeriphs}</peripherals></device>`,
-      200_000,
-    );
-    const elapsedMs = performance.now() - started;
+    const denseSvd = (count: number) =>
+      `<device><peripherals>${Array.from(
+        { length: count },
+        (_, i) =>
+          `<peripheral><name>OV_${String(i)}</name><baseAddress>0x${(0x4000_0000 + i * 4).toString(16)}</baseAddress><addressBlock><offset>0x0</offset><size>0x100000</size><usage>registers</usage></addressBlock></peripheral>`,
+      ).join("")}</peripherals></device>`;
+    const denseRes = expectLinearSvdParse("dense overlaps", 5_000, denseSvd);
     expect(denseRes.ok).toBe(true);
-    expect(elapsedMs).toBeLessThan(1500);
     if (!denseRes.ok) return;
     expect(
       classifyThumbConstant(0x4000_0000, denseRes.value).svdPeripheral,
@@ -892,12 +917,15 @@ describe("firmwareLiteralPools domain scanner", () => {
     ).toBeNull();
 
     // 4. Empty child elements inside a large dim cluster are pruned once at template creation without 90,000x re-walks.
-    const emptyClusters = "<cluster/>".repeat(10_000);
-    const highDimEmptySvd = `<device><peripherals><peripheral><name>EMPTY_CL</name><baseAddress>0x40000000</baseAddress><registers><cluster><name>OUTER%s</name><addressOffset>0x0</addressOffset><dim>90000</dim><dimIncrement>0x4</dimIncrement>${emptyClusters}</cluster></registers></peripheral></peripherals></device>`;
-    const emptyStart = performance.now();
-    const emptyRes = parseSvdPeripheralSpans(highDimEmptySvd, 200_000);
+    // Both factors scale together, so re-walking per array element would cost 4x.
+    const highDimEmptySvd = (count: number) =>
+      `<device><peripherals><peripheral><name>EMPTY_CL</name><baseAddress>0x40000000</baseAddress><registers><cluster><name>OUTER%s</name><addressOffset>0x0</addressOffset><dim>${String(count * 9)}</dim><dimIncrement>0x4</dimIncrement>${"<cluster/>".repeat(count)}</cluster></registers></peripheral></peripherals></device>`;
+    const emptyRes = expectLinearSvdParse(
+      "empty clusters",
+      10_000,
+      highDimEmptySvd,
+    );
     expect(emptyRes.ok).toBe(true);
-    expect(performance.now() - emptyStart).toBeLessThan(500);
 
     // 5. Derived peripheral overriding a parent register without <size> inherits parent <size> and replaces the overridden register.
     const inheritedSizeSvd = `<device><peripherals>
@@ -960,34 +988,31 @@ describe("firmwareLiteralPools domain scanner", () => {
       expect(compactArrRes.value.intervals).toHaveLength(1);
     }
 
-    // 8. Reverse-declared 4,000-deep derivedFrom chain adding 1 distinct register per peripheral shares persistent links without O(N^2) heap copies and refuses promptly.
-    const chainPeriphs = Array.from({ length: 4_000 }, (_, i) => {
-      const derived = i < 3_999 ? ` derivedFrom="CH_${String(i + 1)}"` : "";
-      return `<peripheral${derived}><name>CH_${String(i)}</name><baseAddress>0x${(0x5000_0000 + i * 0x1000).toString(16)}</baseAddress><size>32</size><registers><register><name>R_${String(i)}</name><addressOffset>0x${(i * 4).toString(16)}</addressOffset></register></registers></peripheral>`;
-    }).join("");
-    const chainStart = performance.now();
-    const chainRes = parseSvdPeripheralSpans(
-      `<device><peripherals>${chainPeriphs}</peripherals></device>`,
-      200_000,
-    );
+    // 8. Reverse-declared 4,000-deep derivedFrom chain adding 1 distinct register per peripheral shares persistent links without O(N^2) heap copies and refuses in linear time.
+    const chainSvd = (count: number) =>
+      `<device><peripherals>${Array.from({ length: count }, (_, i) => {
+        const derived =
+          i < count - 1 ? ` derivedFrom="CH_${String(i + 1)}"` : "";
+        return `<peripheral${derived}><name>CH_${String(i)}</name><baseAddress>0x${(0x5000_0000 + i * 0x1000).toString(16)}</baseAddress><size>32</size><registers><register><name>R_${String(i)}</name><addressOffset>0x${(i * 4).toString(16)}</addressOffset></register></registers></peripheral>`;
+      }).join("")}</peripherals></device>`;
+    const chainRes = expectLinearSvdParse("derived chain", 4_000, chainSvd);
     expect(chainRes.ok).toBe(false);
-    expect(performance.now() - chainStart).toBeLessThan(1000);
 
     // 9. 12,000-peripheral derivedFrom chain repeatedly overriding the same register "R" replaces shadowed nodes in O(log K) and completes in linearithmic time.
-    const overrideChainPeriphs = Array.from({ length: 12_000 }, (_, i) => {
-      const derived = i > 0 ? ` derivedFrom="OV_R_${String(i - 1)}"` : "";
-      return `<peripheral${derived}><name>OV_R_${String(i)}</name><baseAddress>0x${(0x6000_0000 + i * 0x10).toString(16)}</baseAddress><size>32</size><registers><register><name>R</name><addressOffset>0x4</addressOffset></register></registers></peripheral>`;
-    }).join("");
-    const ovStart = performance.now();
-    const ovChainRes = parseSvdPeripheralSpans(
-      `<device><peripherals>${overrideChainPeriphs}</peripherals></device>`,
-      200_000,
+    const overrideChainSvd = (count: number) =>
+      `<device><peripherals>${Array.from({ length: count }, (_, i) => {
+        const derived = i > 0 ? ` derivedFrom="OV_R_${String(i - 1)}"` : "";
+        return `<peripheral${derived}><name>OV_R_${String(i)}</name><baseAddress>0x${(0x6000_0000 + i * 0x10).toString(16)}</baseAddress><size>32</size><registers><register><name>R</name><addressOffset>0x4</addressOffset></register></registers></peripheral>`;
+      }).join("")}</peripherals></device>`;
+    const ovChainRes = expectLinearSvdParse(
+      "override chain",
+      12_000,
+      overrideChainSvd,
     );
     expect(ovChainRes.ok).toBe(true);
     if (ovChainRes.ok) {
       expect(ovChainRes.value.intervals).toHaveLength(12_000);
     }
-    expect(performance.now() - ovStart).toBeLessThan(5000);
 
     // 10. Adversarial register names chosen so legacy FNV-1a treap priorities decreased monotonically
     // stay logarithmically balanced in the persistent AVL tree and enforce pre-allocation max_svd_nodes.
