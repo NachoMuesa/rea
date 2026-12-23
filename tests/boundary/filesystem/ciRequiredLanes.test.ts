@@ -916,7 +916,7 @@ it.each([
   },
 );
 
-it("passes a scheduled sweep only when cancelled lanes never acquired a hosted runner", async () => {
+it("passes a scheduled sweep only when unfinished lanes never acquired a hosted runner", async () => {
   const { jobs: workflowJobs, needs } = await requiredNeeds();
   const requiredJob = z
     .object({
@@ -927,6 +927,7 @@ it("passes a scheduled sweep only when cancelled lanes never acquired a hosted r
             if: z.string().optional(),
             run: z.string().optional(),
             env: z.record(z.string(), z.string()).optional(),
+            "continue-on-error": z.boolean().optional(),
           })
           .passthrough(),
       ),
@@ -939,14 +940,19 @@ it("passes a scheduled sweep only when cancelled lanes never acquired a hosted r
   const runnerLookup = requiredJob.steps.find((step) =>
     step.run?.includes("/attempts/${GITHUB_RUN_ATTEMPT}/jobs"),
   );
-  expect(runnerLookup?.if).toBe(
-    "github.event_name == 'schedule' && contains(join(needs.*.result, ','), 'cancelled')",
-  );
+  // A condition on `needs` results skipped this step on every real occurrence:
+  // GitHub reports a lane without a runner as `abandoned`, not `cancelled`.
+  expect(runnerLookup?.if).toBe("github.event_name == 'schedule'");
+  // A failed lookup must not fail a sweep whose lanes all passed.
+  expect(runnerLookup?.["continue-on-error"]).toBe(true);
+  expect(runnerLookup?.run).toContain('> "${RUNNER_TEMP}/run-jobs.json"');
   expect(
     requiredJob.steps.find(
       (step) => step.run === "node scripts/ci/required.mjs",
     )?.env?.CI_RUN_JOBS_PATH,
-  ).toContain("github.event_name == 'schedule'");
+  ).toBe(
+    "${{ github.event_name == 'schedule' && format('{0}/run-jobs.json', runner.temp) || '' }}",
+  );
   const flags = await scopeFlags();
   const root = await createTestTempDirectory("rea-required-runner-");
   const unacquired = {
@@ -971,12 +977,15 @@ it("passes a scheduled sweep only when cancelled lanes never acquired a hosted r
   };
   const gate = async ({
     event = "schedule",
-    result = "cancelled",
+    result = "abandoned",
     runJobs = [unacquired, passed] as unknown[] | null,
+    metadata = undefined as string | undefined,
+    lane = "apple-artifacts",
   } = {}) => {
     const directory = await mkdtemp(join(root, "case-"));
     const runJobsPath = join(directory, "run-jobs.json");
-    if (runJobs)
+    if (metadata !== undefined) await writeFile(runJobsPath, metadata);
+    else if (runJobs)
       // `gh api --paginate --slurp` returns one object per page.
       await writeFile(
         runJobsPath,
@@ -998,7 +1007,7 @@ it("passes a scheduled sweep only when cancelled lanes never acquired a hosted r
         apple: "true",
       },
     };
-    jobs["apple-artifacts"] = { result };
+    jobs[lane] = { result };
     const summary = join(directory, "summary.md");
     const receipts = join(directory, "receipts");
     const execution = executeWorkflowFixture(
@@ -1021,19 +1030,48 @@ it("passes a scheduled sweep only when cancelled lanes never acquired a hosted r
     return { execution, summary, receipts };
   };
 
-  const excused = await gate();
-  await expect(excused.execution).resolves.toMatchObject({
-    stderr: "",
-    stdout: expect.stringContaining(
-      "::warning title=Hosted runner unavailable::GitHub never acquired a hosted runner for: apple-artifacts.",
-    ),
-  });
-  await expect(readFile(excused.summary, "utf8")).resolves.toContain(
-    "no qualification receipt is issued",
-  );
-  // The lane did not run, so the sweep must not claim a qualification.
-  await expect(readdir(excused.receipts)).rejects.toMatchObject({
-    code: "ENOENT",
+  for (const result of ["abandoned", "cancelled"]) {
+    const excused = await gate({ result });
+    await expect(excused.execution, result).resolves.toMatchObject({
+      stderr: "",
+      stdout: expect.stringContaining(
+        "::warning title=Hosted runner unavailable::GitHub never acquired a hosted runner for: apple-artifacts.",
+      ),
+    });
+    await expect(readFile(excused.summary, "utf8")).resolves.toContain(
+      "no qualification receipt is issued",
+    );
+    // The lane did not run, so the sweep must not claim a qualification.
+    await expect(readdir(excused.receipts)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  }
+
+  // Missing or unreadable runner metadata never proves the lane was
+  // unavailable, and the log says why the excuse did not apply.
+  for (const unreadable of [
+    { runJobs: null },
+    { metadata: "" },
+    { metadata: JSON.stringify([{ message: "Not Found" }]) },
+  ]) {
+    await expect(
+      (await gate(unreadable)).execution,
+      JSON.stringify(unreadable),
+    ).rejects.toMatchObject({
+      code: 1,
+      stdout: expect.stringContaining(
+        "::warning title=Runner metadata unavailable::",
+      ),
+      stderr: expect.stringContaining("CI lanes did not pass: apple-artifacts"),
+    });
+  }
+
+  // An unselected lane that never finished blocks like a cancelled one.
+  await expect(
+    (await gate({ event: "push", lane: "docs" })).execution,
+  ).rejects.toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining("CI lanes did not pass: docs"),
   });
 
   for (const blocked of [
@@ -1041,8 +1079,8 @@ it("passes a scheduled sweep only when cancelled lanes never acquired a hosted r
     { runJobs: [timedOut] },
     // One real timeout keeps every cancelled lane blocking.
     { runJobs: [unacquired, timedOut] },
-    // Missing runner metadata never proves the lane was unavailable.
-    { runJobs: null },
+    // A matrix sibling that failed is a real failure of the lane.
+    { runJobs: [unacquired, { ...timedOut, conclusion: "failure" }] },
     { runJobs: [passed] },
     { result: "failure" },
     { event: "push" },
