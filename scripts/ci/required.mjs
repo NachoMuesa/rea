@@ -3,35 +3,56 @@ import { CI_FLAGS, CI_LANES, testShardJob } from "./scopes.mjs";
 import { recordQualification } from "./qualification.mjs";
 
 /**
- * Scheduled main sweeps tolerate cancelled lanes only when GitHub never gave
- * any cancelled job in this attempt a runner. Failures, partial runs, and
- * timeouts after a runner started still block, and pull request or push
- * gating never consults this.
+ * A lane that stopped without a verdict. GitHub reports a job that never got a
+ * hosted runner as `abandoned` in the `needs` context, while the jobs API
+ * reports the same job as `cancelled`.
+ */
+const UNFINISHED_RESULTS = ["cancelled", "abandoned"];
+
+/** Jobs of this attempt, or null when the metadata is missing or unreadable. */
+function readRunJobs(path) {
+  try {
+    const pages = JSON.parse(readFileSync(path, "utf8"));
+    return pages.every((page) => Array.isArray(page.jobs))
+      ? pages.flatMap((page) => page.jobs)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Scheduled main sweeps tolerate unfinished lanes only when every unsuccessful
+ * job in this attempt was cancelled before GitHub gave it a runner. Failures,
+ * partial runs, and timeouts after a runner started still block, and pull
+ * request or push gating never consults this.
  */
 function scheduledRunnerUnavailableLanes(failed) {
-  const path = process.env.CI_RUN_JOBS_PATH;
-  if (process.env.GITHUB_EVENT_NAME !== "schedule" || !path) return [];
-  const cancelled = failed.filter((name) => jobs[name]?.result === "cancelled");
-  if (!cancelled.length) return [];
-  let pages;
-  try {
-    pages = JSON.parse(readFileSync(path, "utf8"));
-  } catch {
+  if (process.env.GITHUB_EVENT_NAME !== "schedule") return [];
+  const unfinished = failed.filter((name) =>
+    UNFINISHED_RESULTS.includes(jobs[name]?.result),
+  );
+  if (!unfinished.length) return [];
+  const runJobs = readRunJobs(process.env.CI_RUN_JOBS_PATH);
+  if (!runJobs) {
+    console.log(
+      `::warning title=Runner metadata unavailable::Could not read the job metadata for this run, so the gate cannot tell whether GitHub ever acquired a hosted runner for: ${unfinished.join(", ")}. These lanes stay blocking.`,
+    );
     return [];
   }
-  const runJobs = Array.isArray(pages)
-    ? pages.flatMap((page) => (Array.isArray(page?.jobs) ? page.jobs : []))
-    : [];
-  const cancelledJobs = runJobs.filter(
-    (job) => job?.status === "completed" && job.conclusion === "cancelled",
+  const unsuccessful = runJobs.filter(
+    (job) =>
+      job?.status === "completed" &&
+      !["success", "skipped"].includes(job.conclusion),
   );
   const neverAcquired = (job) =>
+    job.conclusion === "cancelled" &&
     Array.isArray(job.steps) &&
     job.steps.length === 0 &&
     !job.runner_id &&
     !job.runner_name;
-  return cancelledJobs.length && cancelledJobs.every(neverAcquired)
-    ? cancelled
+  return unsuccessful.length && unsuccessful.every(neverAcquired)
+    ? unfinished
     : [];
 }
 
@@ -122,7 +143,10 @@ const failed = [...new Set(required)]
   .map((name) => (name === "test-shard" ? matrix : name))
   .filter((name) => jobs[name]?.result !== "success");
 for (const [name, job] of Object.entries(jobs)) {
-  if (["failure", "cancelled"].includes(job.result) && !failed.includes(name))
+  if (
+    ["failure", ...UNFINISHED_RESULTS].includes(job.result) &&
+    !failed.includes(name)
+  )
     failed.push(name);
 }
 const unacquired = scheduledRunnerUnavailableLanes(failed);

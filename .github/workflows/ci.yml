@@ -1527,10 +1527,14 @@ jobs:
         with:
           package-manager-cache: false
           node-version-file: .nvmrc
-      # Hosted macOS capacity can leave a scheduled lane cancelled without a
-      # runner. Job metadata lets the gate tell that apart from a real timeout.
-      - name: Read job runner assignment for cancelled scheduled lanes
-        if: github.event_name == 'schedule' && contains(join(needs.*.result, ','), 'cancelled')
+      # Hosted macOS capacity can leave a scheduled lane without a runner. Job
+      # metadata lets the gate tell that apart from a real timeout. Always read
+      # it: `needs` reports such a lane as `abandoned`, not `cancelled`, so the
+      # gate script owns interpreting results. A failed read must not fail a
+      # passing sweep; the gate warns and blocks when it needs missing metadata.
+      - name: Read job runner assignment for scheduled lanes
+        if: github.event_name == 'schedule'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" > "${RUNNER_TEMP}/run-jobs.json"
